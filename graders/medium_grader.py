@@ -1,13 +1,16 @@
+EPSILON = 1e-6
+
+
 def safe_score(score: float) -> float:
     """Clamp score to be strictly between 0 and 1 (validator requirement)."""
     try:
         val = float(score)
     except (TypeError, ValueError):
-        return 0.001
+        return EPSILON
     if val <= 0.0:
-        return 0.001
+        return EPSILON
     if val >= 1.0:
-        return 0.999
+        return 1.0 - EPSILON
     return val
 
 def grade(state):

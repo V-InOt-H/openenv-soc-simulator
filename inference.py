@@ -8,8 +8,8 @@ from env.env import SecurityIncidentEnv
 from env.models import Action
 from graders import easy_grader, medium_grader, hard_grader
 
-API_BASE_URL = os.getenv("API_BASE_URL", "https://integrate.api.nvidia.com/v1")
-MODEL_NAME = os.getenv("MODEL_NAME", "nvidia/llama-3.1-nemotron-70b-instruct")
+API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co")
+MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen2.5-7B-Instruct")
 HF_TOKEN = os.getenv("HF_TOKEN")
 MAX_STEPS = 8
 TEMPERATURE = 0.1
@@ -31,35 +31,42 @@ BENCHMARK = "security-incident-soc"
 # ✅ Unified score safety gate
 # Strictly enforces open interval (0, 1) — never 0.0, never 1.0.
 # =========================
+EPSILON = 1e-6
+
+
 def safe_score(score: float) -> float:
     try:
         val = float(score)
     except (TypeError, ValueError):
-        return 0.001
+        return EPSILON
     if math.isnan(val) or math.isinf(val):
-        return 0.001
+        return EPSILON
     # Clamp strictly to (0, 1)
-    return max(0.001, min(0.999, val))
+    return min(max(val, EPSILON), 1.0 - EPSILON)
 
 # =========================
 # System Prompt (Partial Observability Compliant)
 # =========================
 SYSTEM_PROMPT = """You are a Security Operations Center (SOC) analyst AI.
 Respond to each security incident by taking exactly ONE action per turn.
-Available actions (use EXACT format shown):
-investigate_file('FILE_ID')        - Examine a suspicious file
-investigate_process('PROCESS_ID')  - Examine a suspicious process
-quarantine_file('FILE_ID')         - Isolate a malicious file
-kill_process('PROCESS_ID')         - Stop a malicious process
-ignore_alert()                     - Dismiss the alert (use rarely)
-escalate()                         - Escalate to senior analyst (last resort only)
-Decision rules:
-1. If a file is marked [MALICIOUS]    → quarantine_file('ID')
-2. If a process is marked [SUSPICIOUS] → kill_process('ID')
-3. If status is unknown               → investigate first
-4. Handle ALL threats — do not stop after the first one
-5. Only use escalate() if you truly cannot determine what to do
-Output exactly ONE action and nothing else. Example: quarantine_file('F1')"""
+
+AVAILABLE ACTIONS (use EXACT format - IDs are case-sensitive):
+- investigate_file('F1')   - Use for file IDs starting with F (e.g., F1, F2, F3)
+- investigate_process('P1') - Use for process IDs starting with P (e.g., P1, P2, P3)
+- quarantine_file('F1')     - Quarantine a MALICIOUS file (IDs starting with F)
+- kill_process('P1')       - Kill a SUSPICIOUS process (IDs starting with P)
+- ignore_alert()           - Dismiss the alert (rarely use)
+- escalate()               - Escalate to senior analyst (last resort)
+
+CRITICAL RULES:
+1. If a file shows [MALICIOUS] → IMMEDIATELY quarantine_file('ID')
+2. If a process shows [SUSPICIOUS] → IMMEDIATELY kill_process('ID')
+3. NEVER investigate the same item twice - check your history
+4. After investigating, look at the result and act on it
+5. Handle ALL threats - don't stop after fixing one
+
+OUTPUT FORMAT: Only output the action, nothing else.
+Example: quarantine_file('F1')"""
 
 def log_start(task: str):
     print(f"[START] task={task} env={BENCHMARK} model={MODEL_NAME}", flush=True)
@@ -74,8 +81,7 @@ def log_step(step: int, action: str, reward: float, done: bool, error: Optional[
 def log_end(success: bool, steps: int, rewards: List[float], score: float):
     rewards_str = ",".join(f"{r:.2f}" for r in rewards)
     print(
-        f"[END] success={str(success).lower()} steps={steps} "
-        f"rewards={rewards_str} task_score={score:.4f}",
+        f"[END] success={str(success).lower()} steps={steps} score={score:.2f} rewards={rewards_str}",
         flush=True,
     )
 
@@ -100,10 +106,16 @@ def build_user_prompt(observation, step: int, memory: List[Dict]) -> str:
         for p in processes
     ]) or "  None"
     memory_lines = "\n".join(
-        [f"  - Step {m['step']}: {m['action']} → {m['result']}" for m in memory[-3:]]
+        [f"  - Step {m['step']}: {m['action']} → {m['result']}" for m in memory[-5:]]
     ) or "  None"
     suspicious_count = sum(1 for p in processes if p.get("suspicious"))
     malicious_count = sum(1 for f in files if f.get("is_malicious"))
+    
+    recent_actions = [m['action'].split('(')[0] for m in memory[-3:]]
+    repeat_warning = ""
+    if len(recent_actions) >= 2 and recent_actions[-1] == recent_actions[-2]:
+        repeat_warning = "\n⚠️ WARNING: You just performed the same action twice. Try a DIFFERENT action.\n"
+    
     multi_hint = ""
     if suspicious_count > 1 or malicious_count > 1:
         multi_hint = (
@@ -117,7 +129,7 @@ def build_user_prompt(observation, step: int, memory: List[Dict]) -> str:
         f"Processes:\n{proc_lines}\n"
         f"Recent History:\n{memory_lines}\n"
         f"Last result: {last_result}\n"
-        f"{multi_hint}\n"
+        f"{repeat_warning}{multi_hint}"
         f"Choose next action:"
     )
 
@@ -219,19 +231,18 @@ def run_episode(client: OpenAI, task: str, grader_func):
 
         raw_score = grader_func(env.state)
         score = safe_score(raw_score)
-        # FIX: Use rounding tolerance to prevent 0.499999 >= 0.5 failing
         success = round(score, 4) >= 0.5
         
     finally:
-        score = safe_score(score)
         log_end(success, step, rewards, score)
-        return {
-            "task": task,
-            "success": success,
-            "score": score,
-            "steps": step,
-            "rewards": rewards,
-        }
+        
+    return {
+        "task": task,
+        "success": success,
+        "score": score,
+        "steps": step,
+        "rewards": rewards,
+    }
 
 # =========================
 # 🏁 Main
